@@ -50,6 +50,17 @@ ingress:
     tlsSecret: wiki-ingress-cert
     ingressClassName: ""
 
+gateway:
+  enabled: false # true to create HTTPRoutes
+  name: wiki-web
+  className: "" # required to create Gateway resource
+  allowedRoutes: {} # allowedRoutes for Gateway http/https listeners
+  gatewayAnnotations: {}
+  httpRouteAnnotations: {}
+  httpRouteParentRefs: [] # defaults to gateway.name
+  redirectToHTTPS: false
+  redirectToBasePath: false # creates redirect to WIKI_BASE_PATH if not /
+
 # Optional frontend cache (Varnish). When enabled, ingress path / targets this
 # service instead of ingress.name, and it forwards to backendHost:backendPort.
 frontendcache:
