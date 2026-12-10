@@ -1,5 +1,11 @@
+{{- $services := dict }}
 {{- range $key, $value := .Values.statefulBackendServices }}
-{{- if $value.enabled }}
+{{- if $value.enabled }}{{- $_ := set $services $key $value }}{{- end }}
+{{- end }}
+{{- if .Values.ai.enabled }}
+{{- range $key, $value := .Values.ai.services }}{{- $_ := set $services $key $value }}{{- end }}
+{{- end }}
+{{- range $key, $value := $services }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -16,10 +22,18 @@ spec:
   selector:
     app: {{ $value.name }}
   ports:
+  {{- if $value.servicePorts }}
+  {{- range $p := $value.servicePorts }}
+  - name: {{ $p.name }}
+    port: {{ $p.port }}
+    targetPort: {{ $p.targetPort }}
+    protocol: TCP
+  {{- end }}
+  {{- else }}
   - port: {{ $value.port }}
     targetPort: {{ $value.targetPort }}
     protocol: TCP
     name: http
+  {{- end }}
 ---
-{{- end }}
 {{- end }}

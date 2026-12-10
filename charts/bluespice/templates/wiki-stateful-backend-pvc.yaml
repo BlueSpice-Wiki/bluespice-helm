@@ -1,6 +1,13 @@
+{{- $services := dict }}
 {{- range $key, $value := .Values.statefulBackendServices }}
-{{- if $value.enabled }}
+{{- if $value.enabled }}{{- $_ := set $services $key $value }}{{- end }}
+{{- end }}
+{{- if .Values.ai.enabled }}
+{{- range $key, $value := .Values.ai.services }}{{- $_ := set $services $key $value }}{{- end }}
+{{- end }}
+{{- range $key, $value := $services }}
 {{- range $index, $volume := $value.volumes }}
+{{- if not $volume.existing }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

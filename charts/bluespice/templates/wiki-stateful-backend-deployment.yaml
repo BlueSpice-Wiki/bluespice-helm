@@ -1,5 +1,12 @@
+{{- $services := dict }}
 {{- range $key, $value := .Values.statefulBackendServices }}
-{{- if $value.enabled }}
+{{- if $value.enabled }}{{- $_ := set $services $key $value }}{{- end }}
+{{- end }}
+{{- if .Values.ai.enabled }}
+{{- range $key, $value := .Values.ai.services }}{{- $_ := set $services $key $value }}{{- end }}
+{{- end }}
+{{- range $key, $value := $services }}
+{{- $regcredName := default (printf "%s-regcred" $.Chart.Name) $.Values.global.regcredName }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,20 +29,42 @@ spec:
       securityContext:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with $value.initContainers }}
+      initContainers:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
       - name: {{ $value.name }}
-        image: {{ $value.image | quote }}
+        {{- $img := $value.image }}
+        {{- if not $img }}
+        {{- $baseRepo := default "docker.bluespice.com/bluespice" $.Values.global.image.backendrepo }}
+        {{- $tag := default $.Chart.AppVersion $.Values.global.image.backendTag }}
+        {{- $img = printf "%s/%s:%s" $baseRepo $value.name $tag }}
+        {{- end }}
+        image: {{ $img | quote }}
         imagePullPolicy: {{ default "IfNotPresent" $.Values.global.imagePullPolicy }}
         ports:
+        {{- if $value.ports }}
+        {{- range $p := $value.ports }}
+        - name: {{ $p.name }}
+          containerPort: {{ $p.containerPort }}
+        {{- end }}
+        {{- else }}
         - containerPort: {{ $value.targetPort }}
+        {{- end }}
         {{- with $value.env }}
         env:
-          {{- toYaml $value.env | nindent 10 }}
+          {{- toYaml . | nindent 10 }}
         {{- end }}
-        {{- if eq $value.name "database" }}
+        {{- if or (eq $value.name "database") $value.envFrom }}
         envFrom:
+        {{- if eq $value.name "database" }}
         - secretRef:
             name: bluespice-database-secrets
+        {{- end }}
+        {{- with $value.envFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         {{- end }}
         {{- $extraVolumeMounts := include "bluespice.extraVolumeMounts" (list $ $value) | fromYamlArray }}
         {{- if or $value.volumes $extraVolumeMounts }}
@@ -43,6 +72,9 @@ spec:
         {{- range $vol := $value.volumes }}
         - name: {{ $vol.claim }}
           mountPath: {{ $vol.path }}
+          {{- if $vol.subPath }}
+          subPath: {{ $vol.subPath }}
+          {{- end }}
         {{- end }}
         {{- with $extraVolumeMounts }}
         {{- toYaml . | nindent 8 }}
@@ -52,6 +84,10 @@ spec:
         resources:
           {{- toYaml $value.resources | nindent 10 }}
         {{- end }}
+      {{- if or $.Values.global.regcred $.Values.global.regcredName }}
+      imagePullSecrets:
+        - name: {{ $regcredName }}
+      {{- end }}
       {{- $extraVolumes := include "bluespice.extraVolumes" (list $ $value) | fromYamlArray  }}
       {{- if or $value.volumes $extraVolumes }}
       volumes:
@@ -66,5 +102,4 @@ spec:
       {{- end }}
 
 ---
-{{- end }}
 {{- end }}

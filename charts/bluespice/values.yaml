@@ -36,9 +36,181 @@ global:
     #my-custom-ca:
     #  mountPath: /etc/ssl/certs
 
-# AI service settings (future use)
+# AI services. When enabled, every entry under ai.services (ai backend, Neo4j
+# graph DB, chat) is deployed using the same templates as statefulBackendServices.
 ai:
   enabled: false
+  services:
+    # ---------------------------------------------------------------------------
+    # AI graph database (Neo4j).
+    # ---------------------------------------------------------------------------
+    aiDatabase:
+      name: ai-database
+      extraVolumes: {} # merged with global.extraVolumes
+      extraVolumeMounts: {} # merged with global.extraVolumeMounts
+      image: neo4j:5
+      podSecurityContext: {}
+      ports:
+        - name: http
+          containerPort: 7474
+        - name: bolt
+          containerPort: 7687
+      servicePorts:
+        - name: http
+          port: 7474
+          targetPort: 7474
+        - name: bolt
+          port: 7687
+          targetPort: 7687
+      env:
+        # Neo4j credentials (user is always "neo4j"). Keep the password in sync
+        # with ai.services.ai AI__NEO4J__PASSWORD below.
+        - name: NEO4J_AUTH
+          value: "neo4j/changeme"
+        - name: NEO4J_PLUGINS
+          value: '["apoc"]'
+        - name: NEO4J_apoc_export_file_enabled
+          value: "true"
+        - name: NEO4J_apoc_import_file_enabled
+          value: "true"
+        - name: NEO4J_apoc_import_file_use__neo4j__config
+          value: "true"
+      volumes:
+        - path: /data
+          claim: ai-database-pvc
+          annotations: {}
+          storageClassName: ""
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+
+    # ---------------------------------------------------------------------------
+    # AI backend service.
+    # ---------------------------------------------------------------------------
+    ai:
+      name: ai
+      extraVolumes: {} # merged with global.extraVolumes
+      extraVolumeMounts: {} # merged with global.extraVolumeMounts
+      image: ""                # defaults to {global.image.backendrepo}/ai:{backendTag}
+      port: 8000               # AI backend listens on 8000
+      targetPort: 8000
+      # Block startup until Neo4j accepts connections.
+      initContainers:
+        - name: wait-for-ai-database
+          image: busybox
+          command: ['sh', '-c', 'until nc -z ai-database 7687; do echo waiting for ai-database; sleep 5; done;']
+      env:
+        # --- Neo4j graph DB (deployed above) ---
+        - name: AI__NEO4J__USERNAME
+          value: "neo4j"
+        - name: AI__NEO4J__URL
+          value: "neo4j://ai-database:7687"
+        - name: AI__NEO4J__DATABASE
+          value: "bluespice"
+        - name: AI__NEO4J__PASSWORD
+          value: "changeme"     # must match aiDatabase NEO4J_AUTH password
+        # --- MySQL/MariaDB (reuses the wiki database) ---
+        - name: AI__MYSQL__HOST
+          value: "database"     # in-cluster stateful DB service name
+        - name: AI__MYSQL__USER
+          value: "bluespice"
+        - name: AI__MYSQL__DB_NAME
+          value: "bluespice"
+        - name: AI__MYSQL__PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: bluespice-database-secrets   # created when database.enabled=true
+              key: MARIADB_PASSWORD
+        # --- LLM / embedding provider. Set the provider, then add its key(s). ---
+        - name: AI_PROVIDER
+          value: ""             # azure | google | ionos | ollama | openai
+        - name: AI__SECURITY__STATIC_API_TOKEN
+          valueFrom:            # shared token with chat; from user-created internal-wiki-secrets
+            secretKeyRef:
+              name: internal-wiki-secrets
+              key: CHAT_AI_CHAT_SERVICE_API_KEY
+        - name: AI__ENVIRONMENT
+          value: "production"
+        # - name: AI__AZURE__OPENAI_API_KEY
+        #   value: ""
+        # - name: AI__AZURE__OPENAI_ENDPOINT
+        #   value: ""
+        # - name: AI__OPENAI__API_KEY
+        #   value: ""
+        # - name: AI__GOOGLE__API_KEY
+        #   value: ""
+        # - name: AI__IONOS__API_KEY
+        #   value: ""
+      volumes:
+        # RAG watch dir lives on the shared wiki PVC (existing: true => not created).
+        - path: /watch
+          subPath: bluespice/rag
+          claim: wiki-pvc
+          existing: true
+      resources: {}
+
+    # ---------------------------------------------------------------------------
+    # Chat service (Slack/Teams/Rocketchat bridge + AI chat). Stateless - no volumes.
+    # ---------------------------------------------------------------------------
+    chat:
+      name: chat
+      extraVolumes: {} # merged with global.extraVolumes
+      extraVolumeMounts: {} # merged with global.extraVolumeMounts
+      image: ""                # defaults to {global.image.backendrepo}/chat:{backendTag}
+      ports:
+        - name: bridge
+          containerPort: 3000
+        - name: chat
+          containerPort: 3002
+      servicePorts:
+        - name: bridge
+          port: 3000
+          targetPort: 3000
+        - name: chat
+          port: 3002
+          targetPort: 3002
+      env:
+        - name: CHAT_WIKI_BASE_URL
+          value: "http://wiki-web"     # in-cluster wiki-web Service (port 80)
+        - name: CHAT_WIKI_ARTICLE_ENDPOINT
+          value: ""                    # https://<your-wiki-host>/wiki
+        - name: CHAT_LOG_LEVEL
+          value: "error"
+        - name: CHAT_AI_CHAT_SERVICE_URL
+          value: "http://ai:8000"      # in-cluster ai Service (port 8000)
+        # Internal tokens all read from the user-created `internal-wiki-secrets`
+        # Secret (see README prerequisites). Chat and AI share the same API token.
+        - name: CHAT_AI_CHAT_SERVICE_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: internal-wiki-secrets
+              key: CHAT_AI_CHAT_SERVICE_API_KEY
+        - name: CHAT_BRIDGE_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: internal-wiki-secrets
+              key: INTERNAL_CHAT_TOKEN
+        - name: CHAT_WIKI_ACCESS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: internal-wiki-secrets
+              key: INTERNAL_CHAT_WIKI_ACCESS_TOKEN
+        - name: CHAT_WIKI_CHAT_TOKEN_SALT
+          valueFrom:
+            secretKeyRef:
+              name: internal-wiki-secrets
+              key: INTERNAL_WIKI_TOKEN_AUTH_SALT
+        # --- Optional chat platform providers (add only what you use) ---
+        # - name: CHAT_SLACK_APP_TOKEN
+        #   value: ""
+        # - name: CHAT_SLACK_BOT_TOKEN
+        #   value: ""
+        # - name: CHAT_MSTEAMS_BOT_APP_ID
+        #   value: ""
+        # - name: CHAT_ROCKETCHAT_API_URL
+        #   value: ""
+      resources: {}
 
 #if needed change tls secret and add annottations.
 ingress:
