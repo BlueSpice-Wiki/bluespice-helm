@@ -216,9 +216,40 @@ When enabled, Ingress path `/` targets the `frontendcache` Service instead of `i
 
 | Value | Default | Description |
 |---|---|---|
-| `ai.enabled` | `false` | Enable AI service connection |
+| `ai.enabled` | `false` | Deploy the AI backend, its Neo4j graph DB and the chat service (see [AI services](#ai-services)) |
 | `frontendcache.enabled` | `false` | Deploy the optional frontend cache and route Ingress `/` through it |
 | `statefulBackendServices.search.enabled` | `false` | Enable bundled OpenSearch |
+
+### AI services
+
+Setting `ai.enabled: true` (default `false`) deploys the three workloads defined under `ai.services`:
+
+- `ai` — AI backend (port 8000)
+- `aiDatabase` — Neo4j graph store `ai-database` (ports 7474/7687)
+- `chat` — Slack/Teams/Rocketchat bridge and AI chat endpoint (ports 3000/3002)
+
+```yaml
+ai:
+  enabled: true
+```
+
+When AI is on, the wiki pods are wired to it via `CHAT_HOST: chat`. Then fill in the keys under
+`ai.services.ai`, `ai.services.aiDatabase` and `ai.services.chat`:
+
+- Set the Neo4j password once in `aiDatabase` `NEO4J_AUTH` (`neo4j/<password>`) and keep
+  `ai` `AI__NEO4J__PASSWORD` in sync.
+- Pick a provider via `AI_PROVIDER` (`azure|google|ionos|ollama|openai`) and add only that provider's key(s).
+- The AI backend reuses the wiki database: `AI__MYSQL__PASSWORD` reads `bluespice-database-secrets`,
+  which requires the bundled `statefulBackendServices.database.enabled: true`. For an external DB, point
+  these MySQL keys at your own host/secret.
+- The RAG watch directory shares the existing `wiki-pvc` (`existing: true`, subPath `bluespice/rag`);
+  only `ai-database-pvc` is newly created.
+- Chat's internal tokens (`CHAT_AI_CHAT_SERVICE_API_KEY`, `INTERNAL_CHAT_TOKEN`,
+  `INTERNAL_CHAT_WIKI_ACCESS_TOKEN`, `INTERNAL_WIKI_TOKEN_AUTH_SALT`) read from the `internal-wiki-secrets`
+  Secret created during installation. `CHAT_AI_CHAT_SERVICE_API_KEY` also backs the AI service's
+  `AI__SECURITY__STATIC_API_TOKEN`, so chat and AI share one token.
+- Set `CHAT_WIKI_ARTICLE_ENDPOINT` to your wiki URL and add any Slack/Teams/Rocketchat provider keys you need.
+- Images default to `<global.image.backendrepo>/<name>:<global.image.backendTag>` when `image` is empty.
 
 ### Ingress
 

@@ -102,7 +102,10 @@ spec:
             value: "{{ $envValue }}"
         {{- end }}
         {{- end }}
-        {{- if not $.Values.ai.enabled }}
+        {{- if $.Values.ai.enabled }}
+          - name: CHAT_HOST
+            value: "chat"
+        {{- else }}
           - name: CHAT_HOST
             value: "-"
         {{- end }}
@@ -184,7 +187,10 @@ spec:
             value: "{{ $envValue }}"
         {{- end }}
         {{- end }}
-        {{- if not $.Values.ai.enabled }}
+        {{- if $.Values.ai.enabled }}
+          - name: CHAT_HOST
+            value: "chat"
+        {{- else }}
           - name: CHAT_HOST
             value: "-"
         {{- end }}
