@@ -8,6 +8,9 @@ statelessbackendServices:
     configEnv:
       AI__LLM_PROVIDER: openai
       AI__ENVIRONMENT: mock
+    # mock mode calls no LLM, but ai still requires the provider's key at startup
+    secretEnv:
+      AI__OPENAI__API_KEY: ci-mock-not-a-real-key
 
 statefulBackendServices:
   aiDatabase:

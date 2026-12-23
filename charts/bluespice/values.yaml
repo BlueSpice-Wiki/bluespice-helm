@@ -466,7 +466,7 @@ statelessbackendServices:
     configEnv:
       AI__LLM_PROVIDER: ""          # required: azure, google, ionos, ollama or openai
       # AI__EMBEDDER_PROVIDER: ""   # defaults to the LLM provider
-      AI__ENVIRONMENT: "production" # "mock" returns dummy answers (no LLM needed)
+      AI__ENVIRONMENT: "production" # "mock" returns dummy answers (no LLM is called, but the provider's required settings, e.g. its API key, must still be set)
       AI__LOGGING__LEVEL: "ERROR"
       AI__NEO4J__USERNAME: "neo4j"
       AI__NEO4J__URL: ""

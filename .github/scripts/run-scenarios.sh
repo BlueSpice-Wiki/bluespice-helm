@@ -25,6 +25,19 @@ settle() {
   for d in $(kubectl -n "$NS" get deployment -o name); do
     kubectl -n "$NS" rollout status "$d" --timeout=600s
   done
+  # a container without readiness probe counts as available as soon as it
+  # starts; give crashing containers time to show up, then require all ready
+  sleep 30
+  local bad
+  bad=$(kubectl -n "$NS" get pods -o json | jq -r '.items[]
+    | select(.metadata.deletionTimestamp == null and .status.phase != "Succeeded")
+    | select(any(.status.containerStatuses[]?; .ready | not))
+    | .metadata.name')
+  if [ -n "$bad" ]; then
+    echo "Pods not ready:" $bad >&2
+    kubectl -n "$NS" get pods >&2
+    return 1
+  fi
   "$HERE/check-wiki.sh" "$NS"
 }
 
