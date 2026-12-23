@@ -36,15 +36,26 @@ global:
     #my-custom-ca:
     #  mountPath: /etc/ssl/certs
 
-# AI service settings (future use)
+# AI services: chat (bluespice/chat), ai (bluespice/ai) and the AI database (Neo4j).
+# ai.enabled is the main switch; the entries statelessbackendServices.chat / .ai and
+# statefulBackendServices.aiDatabase can each be turned off (e.g. chat without AI).
+# Requires the keys INTERNAL_CHAT_TOKEN, INTERNAL_CHAT_WIKI_ACCESS_TOKEN and
+# CHAT_AI_CHAT_SERVICE_API_KEY in the internal-wiki-secrets Secret (see README).
 ai:
   enabled: false
+  # Pod CIDR the wiki accepts the chat service token from. The wiki trusts only its
+  # own /24 by default, so on multi-node clusters chat requests get "403 rest-read-denied"
+  # unless this is set to the cluster pod CIDR (e.g. 10.42.0.0/16 on RKE2/k3s).
+  serviceTokenCidr: ""
 
 #if needed change tls secret and add annottations.
 ingress:
     enabled: true
     ingressAnnotations: {}
     wireAnnotations: {}
+    # Merged over ingressAnnotations for the /_chat Ingress. The chat service expects
+    # the /_chat prefix stripped; set the rewrite annotation of your ingress controller.
+    chatAnnotations: {}
     tls: true
     name: wiki-web
     tlsSecret: wiki-ingress-cert
@@ -357,6 +368,162 @@ statelessbackendServices:
     tolerations: []
     affinity: {}
 
+  # Chat service (bluespice/chat). Rendered only when ai.enabled is true.
+  # Keep replicas at 1: a second replica would answer every chat message twice.
+  chat:
+    enabled: true
+    name: chat
+    serviceAnnotations: {}
+    replicas: 1
+    port: 3000          # bridge port the wiki connects to (CHAT_PORT)
+    targetPort: 3000
+    extraPorts:
+      - name: chat      # chat UI, Ingress path /_chat
+        port: 3002
+        targetPort: 3002
+      - name: msteams   # MS Teams connector, Ingress path /_msteams
+        port: 8090
+        targetPort: 8090
+    # Ingress paths of the chat Ingress (see ingress.chatAnnotations). Change them only
+    # for controllers that need a regex path to rewrite, e.g. ingress-nginx:
+    # ingressPath: /_chat(/|$)(.*) with ingressPathType: ImplementationSpecific
+    ingressPath: /_chat
+    ingressPathType: Prefix
+    msteams:
+      enabled: false    # add /_msteams to the chat Ingress
+      ingressPath: /_msteams
+    # Empty values are filled in by the chart: CHAT_WIKI_BASE_URL (wiki Service),
+    # CHAT_WIKI_ARTICLE_ENDPOINT (from wikiEnv) and CHAT_AI_CHAT_SERVICE_URL (ai Service).
+    configEnv:
+      CHAT_WIKI_BASE_URL: ""
+      CHAT_WIKI_ARTICLE_ENDPOINT: ""
+      CHAT_LOG_LEVEL: "info"
+      # Slack
+      # CHAT_SLACK_BOT_NAME: ""
+      # MS Teams
+      # CHAT_MSTEAMS_BOT_TENANT_ID: ""
+      # CHAT_MSTEAMS_BOT_APP_ID: ""
+      # CHAT_MSTEAMS_BOT_APP_TYPE: ""
+      # CHAT_MSTEAMS_BOT_NAME: ""
+      # Rocket.Chat
+      # CHAT_ROCKETCHAT_WS_URL: ""
+      # CHAT_ROCKETCHAT_API_URL: ""
+      # CHAT_ROCKETCHAT_BOT_NAME: ""
+      # CHAT_ROCKETCHAT_USERNAME: ""
+      # CHAT_ROCKETCHAT_SUBSCRIBE_CHANNELS: "general"
+    # Messenger credentials; supply at install time, do not commit real secrets.
+    secretEnv: {}
+      # CHAT_SLACK_APP_TOKEN: ""
+      # CHAT_SLACK_BOT_TOKEN: ""
+      # CHAT_MSTEAMS_BOT_CLIENT_SECRET: ""
+      # CHAT_ROCKETCHAT_PASSWORD_SHA256: ""
+    existingSecret:
+      name: ""          # reuse this Secret for the messenger credentials; skips creation
+    extraEnv:
+      - name: CHAT_BRIDGE_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: internal-wiki-secrets
+            key: INTERNAL_CHAT_TOKEN
+      - name: CHAT_WIKI_ACCESS_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: internal-wiki-secrets
+            key: INTERNAL_CHAT_WIKI_ACCESS_TOKEN
+      - name: CHAT_WIKI_CHAT_TOKEN_SALT
+        valueFrom:
+          secretKeyRef:
+            name: internal-wiki-secrets
+            key: INTERNAL_WIKI_TOKEN_AUTH_SALT
+      - name: CHAT_AI_CHAT_SERVICE_API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: internal-wiki-secrets
+            key: CHAT_AI_CHAT_SERVICE_API_KEY
+    extraVolumes: {} # merged with global.extraVolumes
+    extraVolumeMounts: {} # merged with global.extraVolumeMounts
+    livenessProbe: {}
+    readinessProbe: {}
+    resources: {}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+  # AI service (bluespice/ai). Rendered only when ai.enabled is true.
+  # Reads the files the wiki exports (WikiRAG) from the wiki volume, so it needs
+  # either an RWX wiki-pvc or, with RWO, to run on the wiki's node (see colocateWithWiki).
+  # Keep replicas at 1: every replica would index the same files.
+  ai:
+    enabled: true
+    name: ai
+    serviceAnnotations: {}
+    replicas: 1
+    port: 8000
+    targetPort: 8000
+    # Empty values are filled in by the chart: AI__MYSQL__HOST/USER/DB_NAME (from
+    # wikiEnv) and AI__NEO4J__URL (aiDatabase Service). The MySQL and Neo4j passwords
+    # are injected from the database Secrets.
+    configEnv:
+      AI__LLM_PROVIDER: ""          # required: azure, google, ionos, ollama or openai
+      # AI__EMBEDDER_PROVIDER: ""   # defaults to the LLM provider
+      AI__ENVIRONMENT: "production" # "mock" returns dummy answers (no LLM is called, but the provider's required settings, e.g. its API key, must still be set)
+      AI__LOGGING__LEVEL: "ERROR"
+      AI__NEO4J__USERNAME: "neo4j"
+      AI__NEO4J__URL: ""
+      AI__MYSQL__HOST: ""
+      AI__MYSQL__USER: ""
+      AI__MYSQL__DB_NAME: ""
+      # Azure
+      # AI__AZURE__REGION: "westeurope"
+      # AI__AZURE__OPENAI_ENDPOINT: ""
+      # AI__AZURE__LLM__MODEL_NAME: ""
+      # IONOS
+      # AI__IONOS__MODEL: ""
+      # Ollama
+      # AI__OLLAMA__URL: ""
+      # AI__OLLAMA__MODEL: "llama3.3"
+      # AI__OLLAMA__EMBEDDING_MODEL: "mxbai-embed-large:335m"
+    # Provider API keys; supply at install time, do not commit real secrets.
+    secretEnv: {}
+      # AI__AZURE__OPENAI_API_KEY: ""
+      # AI__OPENAI__API_KEY: ""
+      # AI__IONOS__API_KEY: ""
+      # AI__GOOGLE__API_KEY: ""
+    existingSecret:
+      name: ""          # reuse this Secret for the provider API keys; skips creation
+    extraEnv:
+      - name: AI__SECURITY__STATIC_API_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: internal-wiki-secrets
+            key: CHAT_AI_CHAT_SERVICE_API_KEY
+    # The wiki (wiki-task) writes the export to bluespice/rag below its data directory.
+    volumes:
+      - name: wiki
+        path: /watch
+        claim: wiki-pvc
+        subPath: wiki/bluespice/rag
+        create: false   # mount the existing wiki PVC, do not render a new one
+    # Creates bluespice/rag as the service user (same UID as the wiki) before it is
+    # mounted, so kubelet does not create it as root.
+    prepareDirectory:
+      enabled: true
+      volume: wiki
+      waitFor: wiki/bluespice      # wait until the wiki has initialised its data directory
+      path: wiki/bluespice/rag
+      mode: "0777"
+    # auto: with wikiServicesCombineWebAndTask (RWO wiki-pvc) schedule ai on the wiki's node.
+    # true: always; false: never. Ignored when affinity is set.
+    colocateWithWiki: auto
+    extraVolumes: {} # merged with global.extraVolumes
+    extraVolumeMounts: {} # merged with global.extraVolumeMounts
+    livenessProbe: {}
+    readinessProbe: {}
+    resources: {}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
 statefulBackendServices:
   collabpadsDatabase:
     enabled: true
@@ -433,6 +600,52 @@ statefulBackendServices:
         resources:
           requests:
             storage: "1Gi"
+  # AI database (Neo4j) for the ai service. Rendered only when ai.enabled is true.
+  aiDatabase:
+    enabled: true
+    name: ai-database
+    serviceAnnotations: {}
+    image: neo4j:5.26
+    port: 7687
+    targetPort: 7687
+    # One pod per store: never run two Neo4j pods on the same volume.
+    strategy:
+      type: Recreate
+    extraVolumes: {} # merged with global.extraVolumes
+    extraVolumeMounts: {} # merged with global.extraVolumeMounts
+    podSecurityContext: {}
+    # NEO4J_AUTH is set by the chart from the Secret below (via AI_DATABASE_PASSWORD:
+    # the neo4j image turns every other NEO4J_* variable into a neo4j.conf setting).
+    env:
+      - name: NEO4J_PLUGINS
+        value: '["apoc"]'
+      - name: NEO4J_dbms_usage__report_enabled
+        value: "false"
+      # Mitigation for CVE-2026-114938 (BSSA-2026-10)
+      - name: NEO4J_server_jvm_additional
+        value: "-XX:-UseBASE64Intrinsics"
+      # Size the JVM for larger wikis together with resources, e.g.:
+      # - name: NEO4J_server_memory_heap_max__size
+      #   value: "1G"
+      # - name: NEO4J_server_memory_pagecache_size
+      #   value: "512M"
+    secrets:
+      NEO4J_PASSWORD: ""  # required (min. 8 characters); supply at install time
+    existingSecret:
+      name: ""            # reuse this Secret if set; skips creation
+      passwordKey: NEO4J_PASSWORD
+    resources: {}
+    volumes:
+      - path: /data
+        claim: ai-database-pvc
+        annotations:
+          # keep the graph when AI is turned off; it is reused when AI is turned on again
+          helm.sh/resource-policy: keep
+        storageClassName: ""
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: "5Gi"
 
 # List or map of extra Kubernetes resources to deploy alongside the chart. Supports Helm templating via tpl
 extraDeploy:

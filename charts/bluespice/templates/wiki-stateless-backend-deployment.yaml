@@ -1,6 +1,13 @@
 {{- range $key, $value := .Values.statelessbackendServices }}
-{{- if $value.enabled }}
+{{- if and $value.enabled (include "bluespice.aiGate" (list $ $key $value)) }}
 {{- $regcredName := default (printf "%s-regcred" $.Chart.Name) $.Values.global.regcredName }}
+{{- $baseRepo := default "docker.bluespice.com/bluespice" $.Values.global.image.backendrepo }}
+{{- $tag := default $.Chart.AppVersion $.Values.global.image.backendTag }}
+{{- $image := printf "%s/%s:%s" $baseRepo $value.name $tag }}
+{{- $isAi := eq $key "ai" }}
+{{- $aiDbEnabled := and $isAi (include "bluespice.aiServiceEnabled" (list $ "aiDatabase")) }}
+{{- $wikiWebName := dig "wiki-web" "name" "wiki-web" (default dict $.Values.wikiServices) }}
+{{- $colocateWithWiki := and $isAi (include "bluespice.aiColocatedWithWiki" $) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,6 +18,18 @@ metadata:
     {{- include "bluespice.labels" $ | nindent 4 }}
 spec:
   replicas: {{ default 1 $value.replicas }}
+  {{- if $value.strategy }}
+  strategy:
+    {{- toYaml $value.strategy | nindent 4 }}
+  {{- else if $colocateWithWiki }}
+  {{- /* old pod first, so the RWO wiki volume is released before the successor starts
+         (possibly on another node); not type Recreate: an existing Deployment cannot switch to it */}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       app: {{ $value.name }}
@@ -25,11 +44,44 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       enableServiceLinks: false
+      {{- $prepareDir := default dict $value.prepareDirectory }}
+      {{- if or $aiDbEnabled $prepareDir.enabled }}
+      initContainers:
+      {{- if $aiDbEnabled }}
+      {{- $aiDb := index $.Values.statefulBackendServices "aiDatabase" }}
+        - name: wait-for-ai-database
+          image: busybox
+          command: ['sh', '-c', 'until nc -z {{ $aiDb.name }} {{ $aiDb.port }}; do echo waiting for ai-database; sleep 5; done;']
+      {{- end }}
+      {{- if $prepareDir.enabled }}
+        {{- /* Creates the shared directory as the service user before the main
+               container mounts it via subPath; otherwise kubelet would create it
+               as root and the wiki could no longer write into it. */}}
+        - name: prepare-directory
+          image: {{ $image }}
+          imagePullPolicy: {{ default "IfNotPresent" $.Values.global.imagePullPolicy }}
+          {{- with $.Values.global.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - >-
+              until [ -d "/mnt/prepare/{{ $prepareDir.waitFor }}" ]; do
+              echo "waiting for {{ $prepareDir.waitFor }} to be initialised by the wiki"; sleep 10; done;
+              mkdir -p -m {{ default "0777" $prepareDir.mode }} "/mnt/prepare/{{ $prepareDir.path }}"
+          volumeMounts:
+            - name: {{ $prepareDir.volume }}
+              mountPath: /mnt/prepare
+              {{- with $prepareDir.subPath }}
+              subPath: {{ . }}
+              {{- end }}
+      {{- end }}
+      {{- end }}
       containers:
       - name: {{ $value.name }}
-        {{- $baseRepo := default "docker.bluespice.com/bluespice" $.Values.global.image.backendrepo }}
-        {{- $tag := default $.Chart.AppVersion $.Values.global.image.backendTag }}
-        image: {{ printf "%s/%s:%s" $baseRepo $value.name $tag }}
+        image: {{ $image }}
         imagePullPolicy: {{ default "IfNotPresent" $.Values.global.imagePullPolicy }}
         {{- with $.Values.global.containerSecurityContext }}
         securityContext:
@@ -37,13 +89,26 @@ spec:
         {{- end }}
         ports:
         - containerPort: {{ $value.targetPort }}
+        {{- range $port := $value.extraPorts }}
+        - containerPort: {{ $port.targetPort }}
+          name: {{ $port.name }}
+        {{- end }}
         {{- $collabpadsDbEnabled := and (eq $value.name "collabpads") (and $.Values.statefulBackendServices $.Values.statefulBackendServices.collabpadsDatabase $.Values.statefulBackendServices.collabpadsDatabase.enabled) }}
         {{- $existingSecret := default (dict) $value.existingSecret }}
-        {{- $hasEnvFrom := or $value.configEnv (and (not $collabpadsDbEnabled) (or $value.secretEnv $existingSecret.name)) }}
-        {{- if or $hasEnvFrom $value.extraEnv }}
+        {{- $hasConfigMap := or $value.configEnv (has $key (list "chat" "ai")) }}
+        {{- $hasEnvFrom := or $hasConfigMap (and (not $collabpadsDbEnabled) (or $value.secretEnv $existingSecret.name)) }}
+        {{- $injectedEnv := "" }}
+        {{- if $isAi }}
+        {{- $aiDbSecret := include "bluespice.aiDatabaseSecret" $ | fromYaml }}
+        {{- $injectedEnv = include "bluespice.dbPassEnv" (list $ "AI__MYSQL__PASSWORD") }}
+        {{- if $aiDbEnabled }}
+        {{- $injectedEnv = printf "%s\n- name: AI__NEO4J__PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" $injectedEnv $aiDbSecret.name $aiDbSecret.key }}
+        {{- end }}
+        {{- end }}
+        {{- if or $hasEnvFrom $value.extraEnv $injectedEnv }}
         {{- if $hasEnvFrom }}
         envFrom:
-          {{- if $value.configEnv }}
+          {{- if $hasConfigMap }}
           - configMapRef:
               name: {{ include "bluespice.fullname" $ }}-{{ $value.name }}-config
           {{- end }}
@@ -52,9 +117,14 @@ spec:
               name: {{ default (printf "%s-%s-secret" (include "bluespice.fullname" $) $value.name) $existingSecret.name }}
           {{- end }}
         {{- end }}
-        {{- if $value.extraEnv }}
+        {{- if or $value.extraEnv $injectedEnv }}
         env:
-          {{- toYaml $value.extraEnv | nindent 10 }}
+          {{- with $injectedEnv }}
+          {{- . | trim | nindent 10 }}
+          {{- end }}
+          {{- with $value.extraEnv }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
         {{- end }}
         {{- end }}
         {{- with $value.resources }}
@@ -75,6 +145,12 @@ spec:
         {{- range $vol := $value.volumes }}
         - name: {{ $vol.name }}
           mountPath: {{ $vol.path }}
+          {{- with $vol.subPath }}
+          subPath: {{ . }}
+          {{- end }}
+          {{- if $vol.readOnly }}
+          readOnly: true
+          {{- end }}
         {{- end }}
         {{- with $extraVolumeMounts }}
         {{- toYaml . | nindent 8 }}
@@ -100,9 +176,21 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if $colocateWithWiki }}
+      {{- /* RWO wiki volume (combined wiki pod): the PVC can only be attached
+             to one node, so this pod must run next to the wiki pod. */}}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: {{ $wikiWebName }}
+              topologyKey: kubernetes.io/hostname
+      {{- else }}
       {{- with $value.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- end }}
       {{- with $value.tolerations }}
       tolerations:

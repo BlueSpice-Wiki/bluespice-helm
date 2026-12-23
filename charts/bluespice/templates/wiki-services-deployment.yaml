@@ -1,7 +1,17 @@
 {{- $combineWebTask := default false .Values.wikiServicesCombineWebAndTask }}
 {{- $wikiTask := default (dict) (index .Values.wikiServices "wiki-task") }}
+{{- $aiValues := default dict .Values.ai }}
+{{- $chatEnabled := include "bluespice.aiServiceEnabled" (list $ "chat") }}
+{{- $chat := default dict (index (default dict .Values.statelessbackendServices) "chat") }}
+{{- $aiColocated := include "bluespice.aiColocatedWithWiki" $ }}
+{{- $aiName := dig "ai" "name" "ai" (default dict .Values.statelessbackendServices) }}
 {{- range $key, $value := .Values.wikiServices }}
 {{- if not (and $combineWebTask (eq $key "wiki-task")) }}
+{{- /* ai shares the RWO wiki volume and is pinned to the wiki pod's node: the wiki pod
+       must stop before its successor starts, and should start where ai runs */}}
+{{- $followAi := and $aiColocated (eq $key "wiki-web") }}
+{{- /* combined mode (RWO wiki volume): the new wiki pod must not start while the old one still holds the volume */}}
+{{- $oldPodFirst := or (and $combineWebTask (eq $key "wiki-web")) $followAi }}
 {{- $regcredName := default (printf "%s-regcred" $.Chart.Name) $.Values.global.regcredName }}
 apiVersion: apps/v1
 kind: Deployment
@@ -18,6 +28,17 @@ metadata:
 spec:
   {{- if not (and $value.hpa $value.hpa.enabled) }}
   replicas: {{ $value.replicas }}
+  {{- end }}
+  {{- if $value.strategy }}
+  strategy:
+    {{- toYaml $value.strategy | nindent 4 }}
+  {{- else if $oldPodFirst }}
+  {{- /* old pod first (like Recreate, but an existing Deployment cannot switch its type to Recreate) */}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   {{- end }}
   selector:
     matchLabels:
@@ -102,7 +123,17 @@ spec:
             value: "{{ $envValue }}"
         {{- end }}
         {{- end }}
-        {{- if not $.Values.ai.enabled }}
+        {{- if $chatEnabled }}
+          - name: CHAT_HOST
+            value: {{ $chat.name | quote }}
+          - name: CHAT_PORT
+            value: {{ $chat.port | quote }}
+          {{- with $aiValues.serviceTokenCidr }}
+          - name: WIKI_SERVICE_TOKEN_AUTH_ALLOWED
+            value: {{ . | quote }}
+          {{- end }}
+        {{- else if or (not $aiValues.enabled) $chat }}
+          {{- /* without a chat entry (values from chart <= 1.1.1) keep the old behaviour */}}
           - name: CHAT_HOST
             value: "-"
         {{- end }}
@@ -184,7 +215,17 @@ spec:
             value: "{{ $envValue }}"
         {{- end }}
         {{- end }}
-        {{- if not $.Values.ai.enabled }}
+        {{- if $chatEnabled }}
+          - name: CHAT_HOST
+            value: {{ $chat.name | quote }}
+          - name: CHAT_PORT
+            value: {{ $chat.port | quote }}
+          {{- with $aiValues.serviceTokenCidr }}
+          - name: WIKI_SERVICE_TOKEN_AUTH_ALLOWED
+            value: {{ . | quote }}
+          {{- end }}
+        {{- else if or (not $aiValues.enabled) $chat }}
+          {{- /* without a chat entry (values from chart <= 1.1.1) keep the old behaviour */}}
           - name: CHAT_HOST
             value: "-"
         {{- end }}
@@ -266,9 +307,19 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $value.affinity }}
+      {{- if $value.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml $value.affinity | nindent 8 }}
+      {{- else if $followAi }}
+      affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: {{ $aiName }}
+                topologyKey: kubernetes.io/hostname
       {{- end }}
       {{- with $value.tolerations }}
       tolerations:
