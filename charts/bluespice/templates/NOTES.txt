@@ -1,2 +1,14 @@
 Run the below command to get the password of user  'Admin'.
-kubectl exec <pod name> -n bluespice -- cat /data/initialAdminPassword
+kubectl exec <pod name> -n bluespice -- cat /data/initialAdminPassword{{- if include "bluespice.aiServiceEnabled" (list $ "chat") }}
+
+AI services are enabled (chat{{ if include "bluespice.aiServiceEnabled" (list $ "ai") }}, ai{{ end }}{{ if include "bluespice.aiServiceEnabled" (list $ "aiDatabase") }}, ai-database{{ end }}).
+{{- if not (dig "serviceTokenCidr" "" (default dict .Values.ai)) }}
+WARNING: ai.serviceTokenCidr is empty. The wiki then accepts the chat service token only
+from its own /24 pod range; on multi-node clusters chat requests fail with
+"403 rest-read-denied". Set it to the cluster pod CIDR (e.g. 10.42.0.0/16 on RKE2/k3s).
+{{- end }}
+{{- if and .Values.ingress.enabled (not .Values.ingress.chatAnnotations) }}
+NOTE: ingress.chatAnnotations is empty. The chat service expects the /_chat prefix to be
+stripped; set the path-rewrite annotation of your ingress controller (see README).
+{{- end }}
+{{- end }}

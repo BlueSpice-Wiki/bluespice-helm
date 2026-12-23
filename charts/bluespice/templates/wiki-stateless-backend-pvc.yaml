@@ -1,9 +1,11 @@
 {{- range $svcName, $svc := .Values.statelessbackendServices }}
-{{- if $svc.volumes }}
+{{- if and $svc.volumes (include "bluespice.aiGate" (list $ $svcName $svc)) }}
 {{- range $index, $vol := $svc.volumes }}
 {{- $claimName := default (printf "%s-pvc" $vol.name) $vol.claim }}
 {{- $hasDetails := or $vol.storageClassName $vol.accessModes $vol.resources $vol.claim $vol.path }}
-{{- if $hasDetails }}
+{{- /* create: false mounts an existing PVC (e.g. wiki-pvc) without rendering it */}}
+{{- $create := ternary $vol.create true (kindIs "bool" $vol.create) }}
+{{- if and $hasDetails $create }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

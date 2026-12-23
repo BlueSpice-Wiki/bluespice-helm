@@ -1,5 +1,5 @@
 {{- range $key, $value := .Values.statelessbackendServices }}
-{{- if $value.enabled }}
+{{- if and $value.enabled (include "bluespice.aiGate" (list $ $key $value)) }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -21,6 +21,12 @@ spec:
       targetPort: {{ $value.targetPort }}
       protocol: TCP
       name: http
+    {{- range $port := $value.extraPorts }}
+    - port: {{ $port.port }}
+      targetPort: {{ $port.targetPort }}
+      protocol: TCP
+      name: {{ $port.name }}
+    {{- end }}
 ---
 {{- end }}
 {{- end }}

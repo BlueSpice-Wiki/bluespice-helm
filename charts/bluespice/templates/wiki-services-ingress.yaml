@@ -96,4 +96,52 @@ spec:
     secretName: {{ $.Values.ingress.tlsSecret }}
   {{- end }}
 {{- end }}
+{{- if include "bluespice.aiServiceEnabled" (list $ "chat") }}
+{{- $chat := .Values.statelessbackendServices.chat }}
+{{- /* Separate Ingress so the path rewrite (/_chat/x -> /x) needed by the chat
+       service can be set in ingress.chatAnnotations without touching the wiki. */}}
+{{- $chatAnnotations := mustMergeOverwrite (dict) (default dict $.Values.ingress.ingressAnnotations) (default dict $.Values.ingress.chatAnnotations) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "bluespice.fullname" . }}-chat
+  namespace: {{ default "default" $.Release.Namespace }}
+  labels:
+    {{- include "bluespice.labels" . | nindent 4 }}
+  {{- with $chatAnnotations }}
+  annotations:
+  {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $.Values.ingress.ingressClassName }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  rules:
+  - host: {{ $host }}
+    http:
+      paths:
+      - path: {{ default "/_chat" $chat.ingressPath }}
+        pathType: {{ default "Prefix" $chat.ingressPathType }}
+        backend:
+          service:
+            name: {{ $chat.name }}
+            port:
+              name: chat
+      {{- if dig "msteams" "enabled" false $chat }}
+      - path: {{ dig "msteams" "ingressPath" "/_msteams" $chat }}
+        pathType: {{ default "Prefix" $chat.ingressPathType }}
+        backend:
+          service:
+            name: {{ $chat.name }}
+            port:
+              name: msteams
+      {{- end }}
+  {{- if $.Values.ingress.tls }}
+  tls:
+  - hosts:
+    - {{ $host }}
+    secretName: {{ $.Values.ingress.tlsSecret }}
+  {{- end }}
+{{- end }}
 {{- end }}

@@ -1,5 +1,5 @@
 {{- range $key, $value := .Values.statefulBackendServices }}
-{{- if $value.enabled }}
+{{- if and $value.enabled (include "bluespice.aiGate" (list $ $key $value)) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,6 +9,10 @@ metadata:
     app: {{ $value.name }}
 spec:
   replicas: 1
+  {{- with $value.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       app: {{ $value.name }}
@@ -28,9 +32,24 @@ spec:
         imagePullPolicy: {{ default "IfNotPresent" $.Values.global.imagePullPolicy }}
         ports:
         - containerPort: {{ $value.targetPort }}
+        {{- if eq $key "aiDatabase" }}
+        {{- $aiDbSecret := include "bluespice.aiDatabaseSecret" $ | fromYaml }}
+        env:
+          - name: AI_DATABASE_PASSWORD   # must not start with NEO4J_: the image turns those into neo4j.conf settings
+            valueFrom:
+              secretKeyRef:
+                name: {{ $aiDbSecret.name }}
+                key: {{ $aiDbSecret.key }}
+          - name: NEO4J_AUTH
+            value: "neo4j/$(AI_DATABASE_PASSWORD)"
+          {{- with $value.env }}
+          {{- toYaml . | nindent 10 }}
+          {{- end }}
+        {{- else }}
         {{- with $value.env }}
         env:
           {{- toYaml $value.env | nindent 10 }}
+        {{- end }}
         {{- end }}
         {{- if eq $value.name "database" }}
         envFrom:

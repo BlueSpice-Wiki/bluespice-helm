@@ -6,12 +6,22 @@ on:
     paths:
       - 'charts/**'
       - '.github/workflows/**'
+      - '.github/scripts/**'
   pull_request:
     branches: [5.2.x]
     paths:
       - 'charts/**'
       - '.github/workflows/**'
+      - '.github/scripts/**'
   workflow_dispatch:
+
+env:
+  # Values that enable the AI services without an LLM (mock answers).
+  AI_TEST_ARGS: >-
+    --set ai.enabled=true
+    --set ai.serviceTokenCidr=10.244.0.0/16
+    --set statelessbackendServices.ai.configEnv.AI__LLM_PROVIDER=openai
+    --set statelessbackendServices.ai.configEnv.AI__ENVIRONMENT=mock
 
 jobs:
   helm-lint:
@@ -23,14 +33,56 @@ jobs:
           version: v3.14.0
       - name: helm lint
         run: helm lint ./charts/bluespice --strict
+      - name: helm lint (AI services enabled)
+        run: |
+          helm lint ./charts/bluespice --strict ${AI_TEST_ARGS} \
+            --set-string statefulBackendServices.aiDatabase.secrets.NEO4J_PASSWORD=lint-password
+
+  # Shows how the rendered manifests change against the base branch, with the
+  # default values (AI off). Existing installations get exactly this change on
+  # `helm upgrade`. Informational: intended changes are fine, unexpected ones
+  # (e.g. pod template changes that restart the wiki) should be reviewed.
+  render-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.14.0
+      - name: Render diff against base
+        run: |
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then BASE=HEAD~1; fi
+          git worktree add /tmp/base "$BASE"
+          {
+            echo "### Render diff against \`$(git rev-parse --short "$BASE")\` (AI off)"
+            for args in "" "-f ./charts/bluespice/values-local.yaml"; do
+              echo "#### values: ${args:-chart defaults}"
+              rc=0
+              out=$(./.github/scripts/render-diff.sh /tmp/base/charts/bluespice ./charts/bluespice $args) || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                echo "No change to existing resources."
+              elif [ "$rc" -eq 1 ]; then
+                echo "::warning::Rendered manifests differ from the base (${args:-chart defaults}); existing installations will change on upgrade." >&2
+                printf '```diff\n%s\n```\n' "$out"
+              else
+                echo "::error::Chart failed to render (${args:-chart defaults})" >&2
+                exit 1
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
   deploy-and-test:
     needs: helm-lint
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Helm
         uses: azure/setup-helm@v4
@@ -41,7 +93,7 @@ jobs:
         uses: medyagh/setup-minikube@latest
         with:
           cpus: 2
-          memory: 4096m
+          memory: 6144m
 
       - name: Create internal secrets
         run: |
@@ -57,8 +109,15 @@ jobs:
             --from-literal=INTERNAL_WIKI_TOKEN_AUTH_SALT="$(openssl rand -hex 32)" \
             --from-literal=INTERNAL_WIRE_API_KEY="$(openssl rand -hex 32)"
 
-      - name: Install chart
+      # Install the chart of the base commit first, so the next step tests the
+      # upgrade path existing installations take.
+      - name: Install base chart
         run: |
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then BASE=HEAD~1; fi
+          git worktree add /tmp/base "$BASE"
+          echo "Installing chart of $(git rev-parse --short "$BASE")"
+
           ADMIN_PASS="$(openssl rand -hex 16)"
           DB_PASS="$(openssl rand -hex 16)"
           ROOT_PASS="$(openssl rand -hex 16)"
@@ -66,7 +125,7 @@ jobs:
           echo "::add-mask::$DB_PASS"
           echo "::add-mask::$ROOT_PASS"
 
-          helm install bluespice ./charts/bluespice \
+          helm install bluespice /tmp/base/charts/bluespice \
             --namespace bluespice \
             --values ./charts/bluespice/values-local.yaml \
             --set ingress.enabled=false \
@@ -76,31 +135,72 @@ jobs:
 
       - name: Wait for BlueSpice and verify it serves a wiki page
         run: |
-          set -euo pipefail
-
           kubectl -n bluespice wait --for=condition=Available deployment --all --timeout=600s
+          ./.github/scripts/check-wiki.sh
 
-          # Call the Service from inside the cluster
-          kubectl -n bluespice run wiki-http-check \
+      - name: Upgrade to this chart
+        run: |
+          kubectl -n bluespice get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort > /tmp/pods-before
+          helm upgrade bluespice ./charts/bluespice --namespace bluespice --reuse-values --wait --timeout 10m
+          kubectl -n bluespice wait --for=condition=Available deployment --all --timeout=600s
+          kubectl -n bluespice get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort > /tmp/pods-after
+          if ! diff /tmp/pods-before /tmp/pods-after; then
+            echo "::warning::The upgrade replaced pods; existing installations will restart these services."
+          fi
+          ./.github/scripts/check-wiki.sh
+
+      - name: Enable AI services (mock LLM)
+        run: |
+          NEO4J_PASS="$(openssl rand -hex 16)"
+          echo "::add-mask::$NEO4J_PASS"
+          helm upgrade bluespice ./charts/bluespice --namespace bluespice --reuse-values \
+            ${AI_TEST_ARGS} \
+            --set-string statefulBackendServices.aiDatabase.secrets.NEO4J_PASSWORD="$NEO4J_PASS" \
+            --set-json 'statefulBackendServices.aiDatabase.env=[{"name":"NEO4J_PLUGINS","value":"[\"apoc\"]"},{"name":"NEO4J_server_memory_heap_max__size","value":"512m"},{"name":"NEO4J_server_memory_pagecache_size","value":"128m"},{"name":"NEO4J_server_jvm_additional","value":"-XX:-UseBASE64Intrinsics"}]'
+          kubectl -n bluespice wait --for=condition=Available deployment --all --timeout=900s
+          kubectl -n bluespice get pods -o wide
+
+      - name: Verify AI services
+        run: |
+          set -euo pipefail
+          # The wiki points to the chat service
+          kubectl -n bluespice exec deploy/wiki-web -c wiki-web -- printenv CHAT_HOST | grep -qx chat
+          # ai sees the export directory created for the wiki
+          kubectl -n bluespice exec deploy/ai -- ls -ld /watch
+          # chat bridge, chat UI and ai answer over HTTP inside the cluster
+          kubectl -n bluespice run ai-http-check \
             --image=curlimages/curl:8.11.1 \
             --restart=Never --attach --rm \
             --command -- /bin/sh -c '
-              for i in $(seq 1 120); do
-                if curl -fsSL -o /tmp/wiki.html http://wiki-web/ \
-                   && grep -qi bluespice /tmp/wiki.html; then
-                  echo "BlueSpice served a wiki page over HTTP."
-                  exit 0
-                fi
-                echo "Attempt ${i}/120: wiki not ready yet, retrying in 5s..."
-                sleep 5
+              for url in http://chat:3000/ http://chat:3002/ http://ai:8000/; do
+                code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "$url")
+                echo "$url -> HTTP $code"
+                [ "$code" != "000" ] || exit 1
               done
-              echo "Wiki did not serve a BlueSpice page in time." >&2
-              exit 1
             '
+          ./.github/scripts/check-wiki.sh
+
+      - name: Disable AI services again
+        run: |
+          set -euo pipefail
+          helm upgrade bluespice ./charts/bluespice --namespace bluespice --reuse-values \
+            --set ai.enabled=false --wait --timeout 10m
+          for d in chat ai ai-database; do
+            if kubectl -n bluespice get deployment "$d" >/dev/null 2>&1; then
+              echo "Deployment $d still exists after disabling AI" >&2; exit 1
+            fi
+          done
+          # the Neo4j volume is kept for a later re-enable
+          kubectl -n bluespice get pvc ai-database-pvc
+          kubectl -n bluespice wait --for=condition=Available deployment --all --timeout=600s
+          ./.github/scripts/check-wiki.sh
 
       - name: Debug failure
         if: failure()
         run: |
-          kubectl -n bluespice get pods,svc
+          kubectl -n bluespice get pods,svc,pvc
           kubectl -n bluespice describe pods
           kubectl -n bluespice logs -l app=wiki-web --all-containers --tail=200 || true
+          for app in chat ai ai-database; do
+            kubectl -n bluespice logs -l app=$app --all-containers --tail=100 || true
+          done
