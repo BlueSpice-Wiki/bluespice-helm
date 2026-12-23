@@ -1,0 +1,27 @@
+# AI services (chat, ai, Neo4j) with a mock LLM: no external provider needed.
+ai:
+  enabled: true
+  serviceTokenCidr: 10.244.0.0/16  # Minikube pod network
+
+statelessbackendServices:
+  ai:
+    configEnv:
+      AI__LLM_PROVIDER: openai
+      AI__ENVIRONMENT: mock
+
+statefulBackendServices:
+  aiDatabase:
+    existingSecret:
+      name: ci-ai-database  # created by setup.sh
+    # chart defaults plus a small JVM for the CI runner
+    env:
+      - name: NEO4J_PLUGINS
+        value: '["apoc"]'
+      - name: NEO4J_dbms_usage__report_enabled
+        value: "false"
+      - name: NEO4J_server_jvm_additional
+        value: "-XX:-UseBASE64Intrinsics"
+      - name: NEO4J_server_memory_heap_max__size
+        value: "512m"
+      - name: NEO4J_server_memory_pagecache_size
+        value: "128m"
