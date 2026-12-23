@@ -222,6 +222,8 @@ Disabled by default. `ai.enabled: true` deploys three services, the same as `CHA
 | `ai` | `<global.image.backendrepo>/ai:<global.image.backendTag>` | Answers chat questions with an LLM, based on the pages the wiki exports |
 | `ai-database` | `neo4j:5.26` | Vector and graph store of the `ai` service |
 
+**Pro edition only.** The wiki side of the chat (extensions ChatBot and ChatIntegration) is part of the pro edition (`wikiEnv.configEnv.EDITION: pro`, images from the private registry). With the free images the AI services start, but the wiki has no chat.
+
 Each of them can be turned off on its own, e.g. chat without AI:
 
 ```yaml
